@@ -1,29 +1,47 @@
-# Subtitle Splitter (Premiere Pro CEP Panel)
+# Subtitle Splitter
 
-Requires Premiere Pro 15.0 or later.
+A Premiere Pro panel that splits long captions into short ones, timed to the speech.
 
-Splits selected timeline captions into balanced cues or 2-line breaks obeying **Max words** and **Max letters**, with word-accurate timing from your local cached Whisper model (`faster-whisper`) or audio voiced/syllable fallback.
+## You need
 
-## Requirements
-- Python 3.10+ with `numpy` and `faster-whisper` (already shared with WhisperCaptions / KaraokeCaptions)
-- `ffmpeg` on `PATH` (or set path under Setup)
+- Premiere Pro 15.0 or later, on Windows
+- Python 3.10 or later, with `pip install numpy faster-whisper`
+- [ffmpeg](https://ffmpeg.org/download.html) on your `PATH`
 
 ## Install
-1. Run `install_windows.bat` (copies plugin to `%APPDATA%\Adobe\CEP\extensions\SubtitleSplitter` and enables CSXS debug mode).
-2. Restart Premiere Pro -> **Window > Extensions > Subtitle Splitter**.
 
-## Usage
-Mute music tracks before scanning if you turn Whisper off: loudness timing cannot tell music from speech.
-Clips that are not at 100% speed get even timing, unless the speech is matched on another track.
+1. Download this repository and run `install_windows.bat`.
+2. Restart Premiere Pro.
+3. Open **Window > Extensions > Subtitle Splitter**.
 
-1. Open your sequence and click **Scan active sequence**.
-2. Export your caption track via **File > Export > Captions... (SRT)** and load it in the panel.
-3. Choose scope (**All cues**, **Selected clip(s)**, or **In–Out**) and fine-tune individual cue checkboxes if needed.
-4. Set **Max words / line**, **Max letters / line**, and **Lines per cue** (`1 line` = split into separate timed cues, `2 lines` = wrap 2 lines with line break, then split).
-5. Click **Split & Create Caption Track** (imports the split SRT and adds a new Caption Track on your sequence) or **Split & Save SRT only**. The new SRT is saved next to the one you loaded, unless you set an output folder under Setup.
+The installer turns on Adobe's `PlayerDebugMode`, because this panel is not signed. Premiere will then load any unsigned panel in your extensions folder, so only install panels you trust.
+
+## Use
+
+1. Export your captions as SRT: **File > Export > Captions...**
+2. Open the sequence and click **Scan active sequence**.
+3. Load the SRT and choose which captions to split.
+4. Set the maximum words and letters per line.
+5. Click **Split & Create Caption Track**, or **Split & Save SRT only**.
+
+Your original SRT is not changed. The new one is saved next to it, unless you choose another folder with the gear button.
+
+## Good to know
+
+- Whisper must already be downloaded. To let the panel download it, turn off **Cached local only**.
+- If you turn Whisper off, mute music tracks and scan again. The panel cannot tell music from speech without it.
+- Clips not at 100% speed usually get evenly spread timing.
+- Captions that are split or re-wrapped lose italics and other styling.
 
 ## Tests
+
+The tests need Node.js, but not Premiere.
+
 ```
 python tests/test_engine.py
 node tests/panel.test.js
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
