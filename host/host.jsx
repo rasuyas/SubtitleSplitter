@@ -25,11 +25,10 @@ function ss_scan() {
   try {
     var seq = app.project.activeSequence;
     if (!seq) return ssJ({ error: "No active sequence. Click the timeline first." });
-    var end = ssSecs(seq.end);
-    if (end === null) end = parseFloat(seq.end) / SS_TICKS;
-    var info = { name: String(seq.name), seqEnd: end, clips: [], warnings: [] };
+    var end = parseFloat(seq.end) / SS_TICKS; // seq.end is a string of ticks
+    var info = { name: String(seq.name), seqId: String(seq.sequenceID), clips: [], warnings: [] };
 
-    var t, c, trk, clip, p;
+    var t, c, trk, clip, p, speed;
     for (t = 0; t < seq.audioTracks.numTracks; t++) {
       trk = seq.audioTracks[t];
       try { if (trk.isMuted()) continue; } catch (e1) {}
@@ -41,7 +40,10 @@ function ss_scan() {
           info.warnings.push("A" + (t + 1) + " clip '" + clip.name + "' has no media path - skipped");
           continue;
         }
+        speed = 1;
+        try { speed = clip.isSpeedReversed() ? -1 : clip.getSpeed(); } catch (e5) {}
         info.clips.push({
+          speed: speed,
           track: t,
           start: clip.start.seconds,
           end: clip.end.seconds,
@@ -67,7 +69,6 @@ function ss_scan() {
     }
     info.selStart = s0;
     info.selEnd = s1;
-    info.selCount = sel.length;
     return ssJ(info);
   } catch (err) {
     return ssJ({ error: String(err) });
@@ -90,10 +91,11 @@ function ssFindItem(bin, target) {
   return null;
 }
 
-function ss_importCaptions(srtPath) {
+function ss_importCaptions(srtPath, seqId) {
   try {
     var seq = app.project.activeSequence;
     if (!seq) return ssJ({ error: "No active sequence." });
+    if (String(seq.sequenceID) !== seqId) return ssJ({ error: "The active sequence changed during the run, so nothing was imported. Import the saved SRT into the right sequence." });
     var bin = app.project.getInsertionBin();
     app.project.importFiles([srtPath], true, bin, false);
     var norm = ssNormPath(srtPath);
@@ -103,15 +105,15 @@ function ss_importCaptions(srtPath) {
     var t = new Time();
     t.seconds = 0;
     var attempts = [
-      function () { seq.createCaptionTrack(item, t, Sequence.CAPTION_FORMAT_SUBTITLE); },
-      function () { seq.createCaptionTrack(item, 0, Sequence.CAPTION_FORMAT_SUBTITLE); },
-      function () { seq.createCaptionTrack(item, 0); }
+      function () { return seq.createCaptionTrack(item, t, Sequence.CAPTION_FORMAT_SUBTITLE); },
+      function () { return seq.createCaptionTrack(item, 0, Sequence.CAPTION_FORMAT_SUBTITLE); },
+      function () { return seq.createCaptionTrack(item, 0); }
     ];
     var lastErr = "";
     for (var i = 0; i < attempts.length; i++) {
       try {
-        attempts[i]();
-        return ssJ({ ok: true });
+        if (attempts[i]() !== false) return ssJ({ ok: true });
+        lastErr = "Premiere returned false";
       } catch (e) {
         lastErr = String(e);
       }

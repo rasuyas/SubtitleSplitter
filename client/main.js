@@ -5,7 +5,7 @@
   var fs = req("fs"), path = req("path"), os = req("os"), cp = req("child_process");
   var $ = function (id) { return document.getElementById(id); };
 
-  var scan = null, cues = [], checked = [], running = false;
+  var scan = null, cues = [], checked = [], running = false, srtText = null;
   var FIELDS = ["srt", "maxWords", "maxLetters", "linesPerCue", "model", "lang", "device", "py", "ff", "outDir"];
   var CHECKS = ["keepUnselected", "useWhisper", "localOnly"];
 
@@ -28,15 +28,15 @@
     var o = {};
     FIELDS.forEach(function (k) { o[k] = $(k).value; });
     CHECKS.forEach(function (k) { o[k] = $(k).checked; });
-    var sc = document.querySelector("input[name=scope]:checked");
-    o.scope = sc ? sc.value : "all";
+    o.scope = scopeMode();
     try { localStorage.setItem("ss.settings.v1", JSON.stringify(o)); } catch (e) {}
   }
 
   function loadSettings() {
-    $("outDir").value = path.join(os.tmpdir(), "SubtitleSplitter");
     try {
       var o = JSON.parse(localStorage.getItem("ss.settings.v1") || "{}");
+      // Older versions saved this default. Windows may empty Temp, so use the SRT's own folder instead.
+      if (o.outDir === path.join(os.tmpdir(), "SubtitleSplitter")) o.outDir = "";
       FIELDS.forEach(function (k) { if (o[k] !== undefined && o[k] !== "") $(k).value = o[k]; });
       CHECKS.forEach(function (k) { if (o[k] !== undefined) $(k).checked = !!o[k]; });
       if (o.scope) {
@@ -53,16 +53,22 @@
     $("mcVal").textContent = mc ? (mc + " chars") : "off";
   }
 
-  function activeRange() {
+  function scopeMode() {
     var sc = document.querySelector("input[name=scope]:checked");
-    var mode = sc ? sc.value : "all";
+    return sc ? sc.value : "all";
+  }
+
+  // null = no limit, false = a scope was chosen but the timeline has none
+  function activeRange() {
+    var mode = scopeMode();
+    if (mode === "all") return null;
     if (mode === "sel" && scan && scan.selStart !== null && scan.selEnd !== null) return [scan.selStart, scan.selEnd];
     if (mode === "io" && scan && scan.hasInOut) return [scan.inSec, scan.outSec];
-    return null;
+    return false;
   }
 
   function inRange(cue, rng) {
-    if (!rng) return true;
+    if (!rng) return rng === null;
     var mid = (cue.start + cue.end) / 2;
     return mid >= rng[0] - 0.05 && mid <= rng[1] + 0.05;
   }
@@ -86,7 +92,7 @@
 
     cues.forEach(function (c, idx) {
       var isSel = !!checked[idx];
-      var outOfScope = rng && !inRange(c, rng);
+      var outOfScope = !inRange(c, rng);
       if (isSel) selCnt++;
       var parts = SSSplit.previewSplitCue(c.text, mw, mc, lpc);
       var willSplit = parts.length > 1 || (lpc > 1 && parts[0].indexOf("\n") >= 0);
@@ -99,7 +105,7 @@
       var cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = isSel;
-      cb.onchange = function () { checked[idx] = cb.checked; renderCueList(); };
+      cb.onchange = function () { checked[idx] = cb.checked; renderCueList(); box.children[idx].firstChild.focus(); };
 
       var meta = document.createElement("div");
       meta.className = "meta";
@@ -124,15 +130,17 @@
       row.appendChild(meta);
       box.appendChild(row);
     });
-    $("cueSummary").textContent = selCnt + "/" + cues.length + " selected (" + splitCnt + " will split → " + outCnt + " total cues)";
+    var none = rng === false ? (scopeMode() === "sel" ? "No clip selected" : "No In–Out range") + " in the timeline. Set it, then scan again. " : "";
+    $("cueSummary").textContent = none + selCnt + "/" + cues.length + " selected (" + splitCnt + " will split → " + outCnt + " total cues)";
   }
 
   function loadSrt() {
-    cues = []; checked = [];
+    cues = []; checked = []; srtText = null;
     var p = $("srt").value.trim();
     if (p && fs.existsSync(p)) {
       try {
-        cues = SSSplit.parseSrt(fs.readFileSync(p, "utf8"));
+        srtText = fs.readFileSync(p, "utf8");
+        cues = SSSplit.parseSrt(srtText);
       } catch (e) { log("Could not read SRT: " + e.message); }
     }
     applyScopeChecks();
@@ -160,7 +168,7 @@
     });
   }
 
-  function doScan() {
+  function doScan(keepTicks) {
     return evalJS("ss_scan()").then(function (r) {
       var o;
       try { o = JSON.parse(r); } catch (e) { o = { error: "Could not talk to Premiere (" + r + ")" }; }
@@ -168,6 +176,7 @@
         $("seqInfo").textContent = o.error;
         $("seqInfo").className = "info err";
         scan = null;
+        if (!keepTicks && scopeMode() !== "all") applyScopeChecks();
         return null;
       }
       scan = o;
@@ -177,8 +186,7 @@
       $("seqInfo").textContent = parts.join(" · ");
       $("seqInfo").className = "info";
       if (o.warnings && o.warnings.length) o.warnings.forEach(log);
-      var sc = document.querySelector("input[name=scope]:checked");
-      if ((sc && sc.value !== "all") || checked.length !== cues.length) applyScopeChecks();
+      if (!keepTicks && scopeMode() !== "all") applyScopeChecks();
       return o;
     });
   }
@@ -187,24 +195,39 @@
     if (running) return;
     var srtPath = $("srt").value.trim();
     if (!srtPath || !fs.existsSync(srtPath)) { log("Select a valid .srt file first."); return; }
+    // The job names cues by position, so the list on screen must match the file.
+    var nowText = null;
+    try { nowText = fs.readFileSync(srtPath, "utf8"); } catch (e) { log("Could not read SRT: " + e.message); return; }
+    if (nowText !== srtText) { loadSrt(); log("The SRT file changed, so the list was reloaded. Check the ticks and run again."); return; }
     var selectedIndices = [];
     checked.forEach(function (v, i) { if (v) selectedIndices.push(i); });
     if (!selectedIndices.length) { log("No cues selected."); return; }
+
+    var outDir = $("outDir").value.trim() || path.dirname(srtPath);
+    var base = path.basename(srtPath, path.extname(srtPath));
+    var stamp = new Date().toISOString().replace(/\D/g, ""); // to the millisecond, so no two runs share a file
+    var outSrt = path.join(outDir, base + "_split_" + stamp + ".srt");
+    var jobPath = path.join(os.tmpdir(), "ss_job_" + stamp + ".json");
+    // Find out now, not after minutes of audio work, that the folder cannot be written.
+    try {
+      if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(outSrt, "");
+      fs.unlinkSync(outSrt);
+    } catch (e) { log("Cannot write to the output folder (" + e.message + "). Choose another one under Setup."); return; }
 
     running = true;
     $("btnRunCreate").disabled = true;
     $("btnRunSrt").disabled = true;
     clearLog(); pct(0); saveSettings();
 
-    var outDir = $("outDir").value.trim() || path.join(os.tmpdir(), "SubtitleSplitter");
-    try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
-    var base = path.basename(srtPath, path.extname(srtPath));
-    var stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-    var outSrt = path.join(outDir, base + "_split_" + stamp + ".srt");
-    var jobPath = path.join(os.tmpdir(), "ss_job_" + stamp + ".json");
-
-    var scanPromise = scan ? Promise.resolve(scan) : doScan();
-    scanPromise.then(function (sc) {
+    var before = scan, seqId = null;
+    doScan(true).then(function (sc) {
+      if (!sc && createTrack) throw new Error($("seqInfo").textContent);
+      if (sc && before && sc.seqId !== before.seqId) {
+        applyScopeChecks();
+        throw new Error("Another sequence is active than the one you scanned. Check the ticks and run again.");
+      }
+      if (sc) seqId = sc.seqId;
       var job = {
         srt: srtPath,
         outSrt: outSrt,
@@ -229,10 +252,12 @@
       return new Promise(function (resolve, reject) {
         var py = $("py").value.trim() || "python";
         var script = path.join(extRoot(), "python", "split_engine.py");
-        var proc = cp.spawn(py, [script, jobPath], { windowsHide: true });
+        var proc = cp.spawn(py, [script, jobPath], { windowsHide: true, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" }) });
         var buf = "", errTail = "", result = null;
+        proc.stdout.setEncoding("utf8");
+        proc.stderr.setEncoding("utf8");
         proc.stdout.on("data", function (d) {
-          buf += d.toString();
+          buf += d;
           var lines = buf.split(/\r?\n/); buf = lines.pop();
           lines.forEach(function (ln) {
             if (ln.indexOf("LOG ") === 0) log(ln.slice(4));
@@ -240,7 +265,7 @@
             else if (ln.indexOf("RESULT ") === 0) { try { result = JSON.parse(ln.slice(7)); } catch (e) {} }
           });
         });
-        proc.stderr.on("data", function (d) { errTail = (errTail + d.toString()).slice(-1500); });
+        proc.stderr.on("data", function (d) { errTail = (errTail + d).slice(-1500); });
         proc.on("error", function (e) { reject(new Error("Could not start Python: " + e.message)); });
         proc.on("close", function (code) {
           try { fs.unlinkSync(jobPath); } catch (e) {}
@@ -254,7 +279,7 @@
       log("Done: split " + (st.splitInput || 0) + " cue(s) into " + (st.splitOutput || 0) + " (total output: " + (st.totalOut || 0) + ").");
       log("Saved SRT: " + res.outSrt);
       if (!createTrack) return;
-      return evalJS("ss_importCaptions(" + JSON.stringify(res.outSrt) + ")").then(function (r) {
+      return evalJS("ss_importCaptions(" + JSON.stringify(res.outSrt) + "," + JSON.stringify(seqId) + ")").then(function (r) {
         var o = {}; try { o = JSON.parse(r); } catch (e) { o = { error: r }; }
         log(o.ok ? "Created new Caption Track in sequence." : ("Import note: " + o.error));
       });
@@ -283,7 +308,7 @@
     r.onchange = function () { saveSettings(); applyScopeChecks(); };
   });
 
-  $("btnScan").onclick = doScan;
+  $("btnScan").onclick = function () { doScan(); };
   $("btnSrtBrowse").onclick = function () { pick({ title: "Select exported SRT", types: ["srt"] }, function (p) { $("srt").value = p; saveSettings(); loadSrt(); }); };
   $("btnOutBrowse").onclick = function () { pick({ title: "Output folder", dir: true }, function (p) { $("outDir").value = p; saveSettings(); }); };
   $("btnSelAll").onclick = function () { checked = cues.map(function () { return true; }); renderCueList(); };

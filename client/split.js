@@ -34,21 +34,22 @@
     return out;
   }
 
-  function tokenize(text) {
-    var t = text.split(" ").filter(Boolean);
-    if (t.length === 1) {
-      var m = text.match(CJK);
-      if (m && m.length > 0.6 * text.length) t = Array.from(text);
-    }
-    return t;
+  // Characters as Python counts them: an emoji is one, not two.
+  function len(s) { return Array.from(s).length; }
+
+  // What goes between tokens: nothing for text written without spaces (Japanese, Chinese).
+  function joiner(text) {
+    return text.indexOf(" ") < 0 && (text.match(CJK) || []).length > 0.6 * len(text) ? "" : " ";
   }
 
-  function fits(g, mw, mc) { return (!mw || g.length <= mw) && (!mc || g.join(" ").length <= mc); }
+  function tokenize(text) { return joiner(text) ? text.split(" ").filter(Boolean) : Array.from(text); }
 
-  function splitN(s, n) {
+  function fits(g, mw, mc, sep) { return (!mw || g.length <= mw) && (!mc || len(g.join(sep)) <= mc); }
+
+  function splitN(s, n, sep) {
     if (n <= 1) return [s];
     var cum = [0], i, k;
-    for (i = 0; i < s.length; i++) cum.push(cum[cum.length - 1] + s[i].length + 1);
+    for (i = 0; i < s.length; i++) cum.push(cum[cum.length - 1] + len(s[i]) + sep.length);
     var total = cum[cum.length - 1], cuts = [], prev = 0;
     for (k = 1; k < n; k++) {
       var target = total * k / n, best = null, bd = null;
@@ -64,28 +65,28 @@
     return out;
   }
 
-  function balanced(s, mw, mc) {
+  function balanced(s, mw, mc, sep) {
     var n = 1;
     if (mw) n = Math.max(n, Math.ceil(s.length / mw));
-    if (mc) n = Math.max(n, Math.ceil(s.join(" ").length / mc));
+    if (mc) n = Math.max(n, Math.ceil(len(s.join(sep)) / mc));
     n = Math.min(n, s.length);
     for (;;) {
-      var groups = splitN(s, n);
-      if (n >= s.length || groups.every(function (g) { return fits(g, mw, mc); })) return groups;
+      var groups = splitN(s, n, sep);
+      if (n >= s.length || groups.every(function (g) { return fits(g, mw, mc, sep); })) return groups;
       n++;
     }
   }
 
-  function chunkTokens(toks, mw, mc) {
+  function chunkTokens(toks, mw, mc, sep) {
     if (!mw && !mc) return [toks];
     var sentences = [], cur = [];
     toks.forEach(function (t) { cur.push(t); if (SENT.test(t)) { sentences.push(cur); cur = []; } });
     if (cur.length) sentences.push(cur);
     var pieces = [];
-    sentences.forEach(function (sn) { pieces = pieces.concat(fits(sn, mw, mc) ? [sn] : balanced(sn, mw, mc)); });
+    sentences.forEach(function (sn) { pieces = pieces.concat(fits(sn, mw, mc, sep) ? [sn] : balanced(sn, mw, mc, sep)); });
     var out = []; cur = [];
     pieces.forEach(function (p) {
-      if (cur.length && fits(cur.concat(p), mw, mc)) cur = cur.concat(p);
+      if (cur.length && fits(cur.concat(p), mw, mc, sep)) cur = cur.concat(p);
       else { if (cur.length) out.push(cur); cur = p; }
     });
     if (cur.length) out.push(cur);
@@ -93,15 +94,15 @@
   }
 
   function previewSplitCue(text, mw, mc, lpc) {
-    var groups = chunkTokens(tokenize(text), mw, mc);
+    var sep = joiner(text), groups = chunkTokens(tokenize(text), mw, mc, sep);
     var step = Math.max(1, lpc || 1), cues = [], i;
     for (i = 0; i < groups.length; i += step) {
-      cues.push(groups.slice(i, i + step).map(function (g) { return g.join(" "); }).join("\n"));
+      cues.push(groups.slice(i, i + step).map(function (g) { return g.join(sep); }).join("\n"));
     }
     return cues;
   }
 
-  var api = { parseSrt: parseSrt, fmtTs: fmtTs, tokenize: tokenize, chunkTokens: chunkTokens, previewSplitCue: previewSplitCue };
+  var api = { parseSrt: parseSrt, fmtTs: fmtTs, previewSplitCue: previewSplitCue };
   root.SSSplit = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : this);

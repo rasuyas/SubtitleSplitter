@@ -27,6 +27,10 @@ from difflib import SequenceMatcher
 import numpy as np
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SR = 16000
+PAD = 0.25  # seconds of audio read around each cue
+WINDOW = 30.0  # Whisper always processes 30 s at a time, so neighbouring cues share one run
+MATCH = 0.55  # from this similarity on, the heard words are the caption's words
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 SENT_END = re.compile(r"[.!?\u3002\uff01\uff1f\u2026]+[\"'\u201d\u2019)\]]*$")
 CLAUSE_END = re.compile(r"[,;:\u2014\u2013\u3001\uff0c]+[\"'\u201d\u2019)\]]*$")
@@ -37,17 +41,11 @@ MODEL_REPOS = {
         "deepdml/faster-whisper-large-v3-turbo-ct2",
         "Systran/faster-whisper-large-v3-turbo",
     ],
-    "turbo": [
-        "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
-        "deepdml/faster-whisper-large-v3-turbo-ct2",
-    ],
     "large-v3": ["Systran/faster-whisper-large-v3"],
-    "large-v2": ["Systran/faster-whisper-large-v2"],
     "distil-large-v3": ["Systran/faster-distil-whisper-large-v3"],
     "medium": ["Systran/faster-whisper-medium"],
     "small": ["Systran/faster-whisper-small"],
     "base": ["Systran/faster-whisper-base"],
-    "tiny": ["Systran/faster-whisper-tiny"],
 }
 
 
@@ -108,11 +106,13 @@ def norm(w):
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", w).lower())
 
 
+def joiner(text):
+    """What goes between tokens: nothing for text written without spaces (Japanese, Chinese)."""
+    return "" if " " not in text and len(CJK.findall(text)) > 0.6 * len(text) else " "
+
+
 def tokenize(text):
-    toks = text.split(" ")
-    if len(toks) == 1 and len(CJK.findall(text)) > 0.6 * len(text):
-        toks = list(text)
-    return [t for t in toks if t]
+    return [t for t in text.split(" ") if t] if joiner(text) else list(text)
 
 
 def weight(tok):
@@ -187,10 +187,7 @@ def list_cached_models(hub_dirs=None):
                 continue
             repo = entry[len("models--") :].replace("--", "/", 1)
             short = repo.split("/", 1)[-1]
-            for prefix in ("faster-whisper-", "faster-distil-whisper-"):
-                if short.startswith(prefix):
-                    short = short[len(prefix) :]
-                    break
+            short = re.sub(r"^faster-(distil-)?whisper-", r"\1", short)
             found.append({"name": short, "repo": repo, "path": snap})
     return found
 
@@ -219,32 +216,42 @@ def find_cached_model(name, hub_dirs=None):
 
 
 # ----------------------------------------------------------------- audio I/O
-def extract_wav(ffmpeg, src, src_start, dur, out):
+def read_audio(ffmpeg, src, src_start, dur):
     cmd = [
-        ffmpeg, "-y", "-v", "error",
+        ffmpeg, "-v", "error",
         "-ss", "%.3f" % max(0.0, src_start),
-        "-t", "%.3f" % max(0.05, dur),
-        "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", out,
+        "-t", "%.3f" % dur,
+        "-i", src, "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-",
     ]
-    subprocess.run(cmd, check=True, creationflags=NOWIN)
+    pcm = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, creationflags=NOWIN).stdout
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def read_wav(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    return np.frombuffer(data[44:], dtype=np.int16).astype(np.float32) / 32768.0
+def overlap(c, a, b):
+    return min(b, c["end"]) - max(a, c["start"])
 
 
-def pick_audio(clips, s, e):
-    best, bo = None, 0.0
+def retimed(c):
+    return abs(c.get("speed", 1) - 1) > 0.0001
+
+
+def track_audio(ffmpeg, clips, a, b):
+    """One track as it plays from a to b on the timeline, silent where no usable clip plays. None if all silent."""
+    out = np.zeros(int((b - a) * SR) + 1, np.float32)
     for c in clips:
-        o = min(e, c["end"]) - max(s, c["start"])
-        if o > bo + 1e-6 or (best is not None and abs(o - bo) < 1e-6 and c["track"] < best["track"]):
-            best, bo = c, o
-    if not best or bo <= 0.05:
-        return None
-    tl0 = max(s, best["start"])
-    return best["path"], best["in"] + (tl0 - best["start"]), tl0
+        dur = overlap(c, a, b)
+        if dur < 0.01 or retimed(c):
+            continue
+        s = max(a, c["start"])
+        try:
+            pcm = read_audio(ffmpeg, c["path"], c["in"] + s - c["start"], dur)
+        except Exception as ex:
+            log("Could not read audio of %s (%s)" % (os.path.basename(c["path"]), ex))
+            continue
+        i = int((s - a) * SR)
+        pcm = pcm[: len(out) - i]
+        out[i : i + len(pcm)] = pcm
+    return out if out.any() else None
 
 
 # --------------------------------------------------------------- word timing
@@ -333,10 +340,16 @@ def voiced_mask(wav):
         return None
     fr = wav[: n * hop].reshape(n, hop)
     db = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-6)
-    lo, hi = np.percentile(db, 10), np.percentile(db, 95)
-    if hi - lo < 8:
+    real = db > -100  # gaps between clips are pure digital silence, not the noise floor
+    if not real.any():
         return None
-    v = db > lo + 0.3 * (hi - lo)
+    lo, hi = np.percentile(db[real], 10), np.percentile(db[real], 95)
+    if hi - lo >= 8:
+        v = real & (db > lo + 0.3 * (hi - lo))
+    elif real.all():
+        return None
+    else:
+        v = real
     vv = v.copy()
     i = 0
     while i < n:
@@ -392,19 +405,15 @@ class WhisperAligner:
         if cached_path:
             log("Found cached local Whisper model: %s" % cached_path)
             targets.append((cached_path, True))
-        else:
-            targets.append((name, True))
+        elif not local_only:
+            targets.append((name, False))
             for repo in MODEL_REPOS.get(name.lower(), []):
-                targets.append((repo, True))
-            if not local_only:
-                targets.append((name, False))
-                for repo in MODEL_REPOS.get(name.lower(), []):
-                    targets.append((repo, False))
+                targets.append((repo, False))
 
         dev_pairs = [("cuda", "float16"), ("cpu", "int8")] if dev == "auto" else [
             ("cuda", "float16") if dev == "cuda" else ("cpu", "int8")
         ]
-        last_err = None
+        last_err = "not in the local cache"
         for tgt, lonly in targets:
             for d, ct in dev_pairs:
                 try:
@@ -416,9 +425,9 @@ class WhisperAligner:
                     last_err = ex
         log("Could not load Whisper model '%s' (%s) - falling back to audio/even timing" % (name, last_err))
 
-    def words(self, wav_path, lang):
+    def words(self, audio, lang):
         segs, info = self.model.transcribe(
-            wav_path,
+            audio,
             language=(None if lang in (None, "", "auto") else lang),
             word_timestamps=True,
             vad_filter=True,
@@ -435,16 +444,16 @@ class WhisperAligner:
 
 
 # -------------------------------------------------------- splitting & timing
-def _fits(g, mw, mc):
-    return (not mw or len(g) <= mw) and (not mc or len(" ".join(g)) <= mc)
+def _fits(g, mw, mc, sep):
+    return (not mw or len(g) <= mw) and (not mc or len(sep.join(g)) <= mc)
 
 
-def _split_n(s, n):
+def _split_n(s, n, sep):
     if n <= 1:
         return [s]
     cum = [0]
     for t in s:
-        cum.append(cum[-1] + len(t) + 1)
+        cum.append(cum[-1] + len(t) + len(sep))
     total, cuts, prev = cum[-1], [], 0
     for k in range(1, n):
         target = total * k / n
@@ -465,21 +474,21 @@ def _split_n(s, n):
     return out
 
 
-def _balanced(s, mw, mc):
+def _balanced(s, mw, mc, sep):
     n = 1
     if mw:
         n = max(n, math.ceil(len(s) / mw))
     if mc:
-        n = max(n, math.ceil(len(" ".join(s)) / mc))
+        n = max(n, math.ceil(len(sep.join(s)) / mc))
     n = min(n, len(s))
     while True:
-        groups = _split_n(s, n)
-        if n >= len(s) or all(_fits(g, mw, mc) for g in groups):
+        groups = _split_n(s, n, sep)
+        if n >= len(s) or all(_fits(g, mw, mc, sep) for g in groups):
             return groups
         n += 1
 
 
-def chunk_tokens(toks, mw, mc):
+def chunk_tokens(toks, mw, mc, sep=" "):
     if not mw and not mc:
         return [toks]
     sentences, cur = [], []
@@ -492,10 +501,10 @@ def chunk_tokens(toks, mw, mc):
         sentences.append(cur)
     pieces = []
     for sn in sentences:
-        pieces += [sn] if _fits(sn, mw, mc) else _balanced(sn, mw, mc)
+        pieces += [sn] if _fits(sn, mw, mc, sep) else _balanced(sn, mw, mc, sep)
     out, cur = [], []
     for p in pieces:
-        if cur and _fits(cur + p, mw, mc):
+        if cur and _fits(cur + p, mw, mc, sep):
             cur = cur + p
         else:
             if cur:
@@ -522,19 +531,19 @@ def split_cue(cue, mw, mc, lines_per_cue, word_timing=None):
     toks = tokenize(cue["text"])
     if not toks:
         return []
-    line_groups = chunk_tokens(toks, mw, mc)
+    sep = joiner(cue["text"])
+    line_groups = chunk_tokens(toks, mw, mc, sep)
     lpc = max(1, int(lines_per_cue or 1))
     cue_batches = [line_groups[i : i + lpc] for i in range(0, len(line_groups), lpc)]
 
     if len(cue_batches) == 1:
-        text = "\n".join(" ".join(g) for g in cue_batches[0])
-        return [{"start": cue["start"], "end": cue["end"], "text": text, "method": "keep"}]
+        text = "\n".join(sep.join(g) for g in cue_batches[0])
+        return [{"start": cue["start"], "end": cue["end"], "text": text}]
 
     if word_timing is None:
         starts, ends = _spread_interval([weight(t) for t in toks], cue["start"], cue["end"])
-        method = "even"
     else:
-        starts, ends, method = word_timing
+        starts, ends = word_timing
 
     starts, ends = _normalize_word_bounds(starts, ends, cue["start"], cue["end"])
     out = []
@@ -556,11 +565,85 @@ def split_cue(cue, mw, mc, lines_per_cue, word_timing=None):
         out.append({
             "start": s0,
             "end": max(e0, s0 + 0.08),
-            "text": "\n".join(" ".join(g) for g in batch),
-            "method": method,
+            "text": "\n".join(sep.join(g) for g in batch),
         })
         a = b
     return out
+
+
+def cue_timings(caps, need, clips, ff, wh, lang):
+    """Word times {cue index: (starts, ends)} from audio. Cues without usable audio are left out."""
+    timings, last = {}, None
+    tracks = sorted({c["track"] for c in clips})
+    batches = []
+    for i in sorted(need, key=lambda i: caps[i]["start"]):
+        if batches and caps[i]["end"] - caps[batches[-1][0]]["start"] + 2 * PAD <= WINDOW:
+            batches[-1].append(i)
+        else:
+            batches.append([i])
+
+    for bn, batch in enumerate(batches):
+        g0 = max(0.0, caps[batch[0]]["start"] - PAD)
+        g1 = max(caps[i]["end"] for i in batch) + PAD
+        cache = {}
+
+        def audio(t):
+            if t not in cache:
+                cache[t] = track_audio(ff, [c for c in clips if c["track"] == t], g0, g1)
+            return cache[t]
+
+        # Voice and music sit on different tracks: keep, per cue, the track whose words match the caption best.
+        heard = {}
+        if wh and wh.model is not None:
+            for t in sorted(tracks, key=lambda t: t != last):
+                if audio(t) is None:
+                    continue
+                try:
+                    words, dl = wh.words(audio(t), lang)
+                except Exception as ex:
+                    log("Whisper failed (%s) - using audio timing" % ex)
+                    continue
+                for i in batch:
+                    c = caps[i]
+                    sp = [(a + g0, b + g0, w) for a, b, w in words
+                          if c["start"] - 0.08 <= g0 + (a + b) / 2 <= c["end"] + 0.08]
+                    sim = SequenceMatcher(None, norm(c["text"]), norm("".join(w[2] for w in sp))).ratio() if sp else 0.0
+                    if sim > (heard[i][0] if i in heard else 0.0):
+                        heard[i] = (sim, sp, t, dl)
+                if all(i in heard and heard[i][0] >= MATCH for i in batch):
+                    break
+            if heard:
+                top = max(heard.values(), key=lambda h: h[0])
+                if top[0] >= MATCH:
+                    last = top[2]
+
+        for i in batch:
+            c, toks = caps[i], tokenize(caps[i]["text"])
+            t0, t1 = c["start"], c["end"]
+            sim, sp, _, dl = heard.get(i, (0.0, None, None, ""))
+            if sp and sim >= MATCH:
+                timings[i] = mode_aligned(toks, sp, t0, t1)
+                how = "aligned, %s sim=%.2f" % (dl, sim)
+            elif any(retimed(k) and overlap(k, t0, t1) > 0.05 for k in clips):
+                how = "even, clip speed is not 100%"
+            elif sp:
+                timings[i] = mode_anchored(toks, sp)
+                how = "anchored, %s sim=%.2f" % (dl, sim)
+            else:
+                how = "even"
+                # shortcut: loudness cannot tell voice from music, mute music tracks when Whisper is off
+                played = {t: sum(max(0.0, overlap(k, t0, t1)) for k in clips if k["track"] == t) for t in tracks}
+                for t in sorted(tracks, key=lambda t: (t != last, -round(played[t], 2))):
+                    if played[t] <= 0.05 or audio(t) is None:
+                        continue
+                    k0 = max(0, int((t0 - PAD - g0) * SR))
+                    vt = mode_voiced(toks, audio(t)[k0 : int((t1 + PAD - g0) * SR)], t0, t1, g0 + k0 / SR)
+                    if vt:
+                        timings[i], how = vt, "voiced"
+                        break
+            log("Cue %d [%s]: %s" % (i + 1, how, c["text"][:45]))
+        progress((bn + 1) / len(batches))
+    return timings
 
 
 def time_and_split(job):
@@ -571,84 +654,30 @@ def time_and_split(job):
     selected = set(job.get("selectedIndices", list(range(len(caps)))))
     keep_unselected = bool(job.get("keepUnselected", True))
     clips = job.get("clips") or []
-    lang = (job.get("whisper") or {}).get("language", "auto")
+    whisper = job.get("whisper") or {}
 
-    need_whisper = False
-    for idx in selected:
-        if 0 <= idx < len(caps):
-            toks = tokenize(caps[idx]["text"])
-            if len(chunk_tokens(toks, mw, mc)) > lpc:
-                need_whisper = True
-                break
+    line_cnt = {i: len(chunk_tokens(tokenize(c["text"]), mw, mc, joiner(c["text"])))
+                for i, c in enumerate(caps) if i in selected}
+    need = [i for i, n in line_cnt.items() if n > lpc]
+    timings = {}
+    if need and clips:
+        timings = cue_timings(caps, need, clips, job.get("ffmpeg", "ffmpeg"), WhisperAligner(whisper),
+                              whisper.get("language", "auto"))
+    elif need:
+        log("No timeline audio - using even timing")
 
-    wh = WhisperAligner(job.get("whisper") or {}) if (need_whisper and clips) else None
-    ff = job.get("ffmpeg", "ffmpeg")
-    pad = 0.25
     out_cues = []
-    stats = {"splitInput": 0, "splitOutput": 0, "kept": 0, "methods": {}}
-
-    with tempfile.TemporaryDirectory(prefix="ss_") as tmp:
-        done = 0
-        total_sel = max(1, len(selected))
-        for idx, c in enumerate(caps):
-            if idx not in selected:
-                if keep_unselected:
-                    out_cues.append({"start": c["start"], "end": c["end"], "text": c["raw"] or c["text"]})
-                    stats["kept"] += 1
-                continue
-
-            done += 1
-            toks = tokenize(c["text"])
-            groups = chunk_tokens(toks, mw, mc)
-            if len(groups) <= lpc:
-                res = split_cue(c, mw, mc, lpc, None)
-                out_cues.extend(res)
-                stats["kept"] += 1
-                progress(done / total_sel)
-                continue
-
-            stats["splitInput"] += 1
-            t0, t1 = c["start"], c["end"]
-            timing = None
-            src = pick_audio(clips, t0 - pad, t1 + pad) if clips else None
-            if src:
-                path, s_start, wav_t0 = src
-                try:
-                    wav_path = os.path.join(tmp, "c%d.wav" % idx)
-                    extract_wav(ff, path, s_start, (t1 + pad) - wav_t0, wav_path)
-                    wav = read_wav(wav_path)
-                    if wh and wh.model is not None:
-                        sp, dl = wh.words(wav_path, lang)
-                        sp = [(a + wav_t0, b + wav_t0, w) for a, b, w in sp if w]
-                        sp = [w for w in sp if t0 - 0.08 <= (w[0] + w[1]) / 2 <= t1 + 0.08]
-                        if sp:
-                            sim = SequenceMatcher(None, norm(" ".join(toks)), norm("".join(w[2] for w in sp))).ratio()
-                            if sim >= 0.55:
-                                s_arr, e_arr = mode_aligned(toks, sp, t0, t1)
-                                timing = (s_arr, e_arr, "aligned")
-                            else:
-                                s_arr, e_arr = mode_anchored(toks, sp)
-                                timing = (s_arr, e_arr, "anchored")
-                            log("Cue %d [%s, %s sim=%.2f]: %s" % (idx + 1, timing[2], dl, sim, c["text"][:45]))
-                    if timing is None:
-                        vt = mode_voiced(toks, wav, t0, t1, wav_t0)
-                        if vt:
-                            timing = (vt[0], vt[1], "voiced")
-                            log("Cue %d [voiced]: %s" % (idx + 1, c["text"][:45]))
-                except Exception as ex:
-                    log("Cue %d audio issue (%s) - using even timing" % (idx + 1, ex))
-
-            if timing is None:
-                ss, ee = _spread_interval([weight(t) for t in toks], t0, t1)
-                timing = (ss, ee, "even")
-                log("Cue %d [even]: %s" % (idx + 1, c["text"][:45]))
-
-            res = split_cue(c, mw, mc, lpc, timing)
-            out_cues.extend(res)
+    stats = {"splitInput": len(need), "splitOutput": 0}
+    for idx, c in enumerate(caps):
+        # An unselected cue, or one that is and stays a single line, keeps its text and tags as they are.
+        if idx not in selected or (line_cnt[idx] == 1 and "\n" not in c["raw"]):
+            if idx in selected or keep_unselected:
+                out_cues.append({"start": c["start"], "end": c["end"], "text": c["raw"]})
+            continue
+        res = split_cue(c, mw, mc, lpc, timings.get(idx))
+        out_cues.extend(res)
+        if line_cnt[idx] > lpc:
             stats["splitOutput"] += len(res)
-            m = timing[2]
-            stats["methods"][m] = stats["methods"].get(m, 0) + 1
-            progress(done / total_sel)
 
     # Guarantee strictly non-overlapping monotonic cues
     out_cues.sort(key=lambda x: (x["start"], x["end"]))
