@@ -44,4 +44,4 @@ node tests/panel.test.js
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE). Copyright 2026 Rasuyas.
