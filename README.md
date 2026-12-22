@@ -1,5 +1,7 @@
 # Subtitle Splitter (Premiere Pro CEP Panel)
 
+Requires Premiere Pro 15.0 or later.
+
 Splits selected timeline captions into balanced cues or 2-line breaks obeying **Max words** and **Max letters**, with word-accurate timing from your local cached Whisper model (`faster-whisper`) or audio voiced/syllable fallback.
 
 ## Requirements
