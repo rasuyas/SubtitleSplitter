@@ -34,7 +34,7 @@ function srt(name, texts) {
   return p;
 }
 
-function panel(saved, scan) {
+function panel(saved, scan, req, proc) {
   var els = {}, P = { scan: scan, evals: [] };
   function el() { return { value: "", checked: false, textContent: "", style: {}, options: [], children: [], focus: function () { P.focused = this; },
     appendChild: function (c) { this.children.push(c); this.firstChild = this.children[0]; }, set innerHTML(v) { this.children = []; } }; }
@@ -47,7 +47,7 @@ function panel(saved, scan) {
     return hit; } };
   var store = { getItem: function () { return JSON.stringify(Object.assign({ maxWords: "2", linesPerCue: "1", py: "python" }, saved)); }, setItem: function () {} };
   var SSSplit = require(path.join(root, "client/split.js"));
-  new Function("require", "window", "document", "localStorage", "SSSplit", fs.readFileSync(path.join(root, "client/main.js"), "utf8"))(require, win, doc, store, SSSplit);
+  new Function("require", "window", "document", "localStorage", "SSSplit", "process", fs.readFileSync(path.join(root, "client/main.js"), "utf8"))(req || require, win, doc, store, SSSplit, proc || process);
   P.log = function () { return P.$("log").textContent; };
   P.run = function (id) { P.$(id).onclick(); return new Promise(function (res) { (function wait() { P.$(id).disabled ? setTimeout(wait, 20) : res(); })(); }); };
   return P;
@@ -92,6 +92,20 @@ function outputs() { return fs.readdirSync(tmp).filter(function (f) { return /_s
   p.$("outDir").value = path.join(file, "sub");
   await p.run("btnRunSrt");
   assert(/Cannot write to the output folder/.test(p.log()), p.log());
+
+  // macOS: Homebrew is on PATH, and the default Python is the installer's own, else python3
+  var cmds = [], env = { PATH: "/usr/bin" }, home = path.join(tmp, "home"), bin = path.join(home, "Library", "Application Support", "SubtitleSplitter", "venv", "bin");
+  function macPanel(py) {
+    panel({ py: py }, SCAN, function (m) {
+      return m === "child_process" ? { execFile: function (c) { cmds.push(c); } } : m === "os" ? { homedir: function () { return home; }, tmpdir: os.tmpdir } : require(m);
+    }, { platform: "darwin", env: env });
+  }
+  macPanel("python");
+  assert.strictEqual(env.PATH, "/opt/homebrew/bin:/usr/local/bin:/usr/bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "python"), "");
+  macPanel("python"); macPanel("/my/python");
+  assert.deepStrictEqual(cmds, ["python3", path.join(bin, "python"), "/my/python"]);
 
   fs.rmSync(tmp, { recursive: true });
   console.log("panel.test: OK");

@@ -3,6 +3,10 @@
   var cs = window.__adobe_cep__;
   var req = (typeof require !== "undefined") ? require : window.cep_node.require;
   var fs = req("fs"), path = req("path"), os = req("os"), cp = req("child_process");
+  var mac = process.platform === "darwin";
+  // apps opened from Finder get a bare PATH without Homebrew, where ffmpeg and python3 live
+  if (mac) process.env.PATH = "/opt/homebrew/bin:/usr/local/bin:" + process.env.PATH;
+  var venvPython = path.join(os.homedir(), "Library", "Application Support", "SubtitleSplitter", "venv", "bin", "python"); // made by install.command
   var $ = function (id) { return document.getElementById(id); };
 
   var scan = null, cues = [], checked = [], running = false, srtText = null;
@@ -13,6 +17,12 @@
     var p = decodeURIComponent(cs.getSystemPath("extension")).replace(/^file:\/\//, "");
     if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
     return p;
+  }
+  function pythonCmd() {
+    var v = $("py").value.trim();
+    if (v && v !== "python") return v; // "python" is the field's default; macOS has no such command
+    if (!mac) return "python";
+    return fs.existsSync(venvPython) ? venvPython : "python3";
   }
   function evalJS(code) { return new Promise(function (res) { cs.evalScript(code, res); }); }
   function log(msg) { var el = $("log"); el.textContent += msg + "\n"; el.scrollTop = el.scrollHeight; }
@@ -147,7 +157,7 @@
   }
 
   function checkCachedModels() {
-    var py = $("py").value.trim() || "python";
+    var py = pythonCmd();
     var script = path.join(extRoot(), "python", "split_engine.py");
     cp.execFile(py, [script, "--list-cached"], { windowsHide: true }, function (err, stdout) {
       if (err) { $("cacheInfo").textContent = "Could not query Python cache (" + err.message + ")"; return; }
@@ -250,7 +260,7 @@
       log("Splitting " + selectedIndices.length + " selected cue(s)...");
 
       return new Promise(function (resolve, reject) {
-        var py = $("py").value.trim() || "python";
+        var py = pythonCmd();
         var script = path.join(extRoot(), "python", "split_engine.py");
         var proc = cp.spawn(py, [script, jobPath], { windowsHide: true, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" }) });
         var buf = "", errTail = "", result = null;

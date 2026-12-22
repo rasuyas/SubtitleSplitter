@@ -4,13 +4,17 @@ A Premiere Pro panel that splits long captions into short ones, timed to the spe
 
 ## You need
 
-- Premiere Pro 15.0 or later, on Windows
-- Python 3.10 or later, with `pip install numpy faster-whisper`
+- Premiere Pro 15.0 or later, on Windows or macOS (not tested on a real Mac yet)
+- Python 3.10 or later. On Windows, also run `pip install numpy faster-whisper`; the macOS installer does it for you
 - [ffmpeg](https://ffmpeg.org/download.html) on your `PATH`
+
+On macOS, [Homebrew](https://brew.sh) installs both: `brew install python@3.12 ffmpeg`
 
 ## Install
 
-1. Download this repository and run `install_windows.bat`.
+1. Download this repository and run the installer:
+   - **Windows:** `install_windows.bat`
+   - **macOS:** run `bash install.command` in Terminal from the downloaded folder. It puts the Python packages in their own environment at `~/Library/Application Support/SubtitleSplitter/venv`, which the panel uses by default.
 2. Restart Premiere Pro.
 3. Open **Window > Extensions > Subtitle Splitter**.
 
