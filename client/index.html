@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Subtitle Splitter</title>
+<style>
+  * { box-sizing: border-box; }
+  body { background:#232323; color:#ddd; font:12px/1.4 sans-serif; margin:10px; }
+  h4 { margin:12px 0 4px; color:#9aa4b2; font-weight:600; text-transform:uppercase; font-size:10px; letter-spacing:0.8px; }
+  label { display:block; margin-top:6px; color:#ccc; }
+  input[type=text], select { width:100%; background:#1a1a1a; color:#eee; border:1px solid #444; padding:4px 6px; border-radius:3px; margin-top:2px; }
+  input[type=range] { width:100%; margin:2px 0; }
+  .row { display:flex; gap:6px; align-items:center; }
+  .row > * { flex:1; }
+  .row .fit { flex:0 0 auto; }
+  .val { float:right; color:#8ab4ff; font-weight:600; }
+  .info { font-size:11px; color:#9aa4b2; background:#1b1b1b; border:1px solid #333; padding:5px 7px; border-radius:3px; margin-top:5px; }
+  .info.err { color:#ff8a80; border-color:#5a2d2d; }
+  .radios { display:flex; gap:8px; margin-top:5px; flex-wrap:wrap; }
+  .radios label { margin:0; display:flex; align-items:center; gap:3px; cursor:pointer; font-size:11px; }
+  button { margin-top:8px; padding:7px 10px; width:100%; background:#3a6df0; color:#fff; border:0; border-radius:3px; cursor:pointer; font-size:12px; font-weight:600; }
+  button:disabled { opacity:0.5; cursor:default; }
+  button.sec { background:#3b3b3b; font-weight:normal; }
+  button.sm { margin:0; padding:3px 8px; width:auto; font-size:11px; }
+  .cues { background:#181818; border:1px solid #333; border-radius:3px; max-height:170px; overflow-y:auto; margin-top:4px; }
+  .cue { display:flex; gap:6px; align-items:flex-start; padding:4px 6px; border-bottom:1px solid #252525; font-size:11px; }
+  .cue:last-child { border-bottom:0; }
+  .cue.out { opacity:0.45; }
+  .cue input { margin-top:2px; }
+  .cue .meta { flex:1; min-width:0; }
+  .cue .tm { color:#7a869a; font-size:10px; }
+  .cue .txt { color:#e6e6e6; white-space:pre-wrap; word-break:break-word; }
+  .cue .pv { color:#8ab4ff; font-size:10px; margin-top:2px; white-space:pre-wrap; }
+  .bar { height:5px; background:#181818; border-radius:3px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; width:0; background:#3a6df0; transition:width 0.12s; }
+  pre { background:#181818; border:1px solid #333; border-radius:3px; padding:6px; height:95px; overflow:auto; white-space:pre-wrap; margin:6px 0 0; font-size:11px; }
+  details { margin-top:8px; }
+  summary { cursor:pointer; color:#9aa4b2; font-size:11px; }
+  .hint { font-size:10px; color:#888; margin-top:2px; }
+</style>
+</head>
+<body>
+  <h4>1. Timeline &amp; Captions</h4>
+  <div class="row">
+    <button class="sec" id="btnScan" style="margin-top:0">Scan active sequence</button>
+  </div>
+  <div class="info" id="seqInfo">Click Scan to read timeline audio &amp; selection.</div>
+
+  <label>Exported Captions (.srt)
+    <div class="row">
+      <input type="text" id="srt" placeholder="File > Export > Captions... (SRT)">
+      <button class="sec sm fit" id="btnSrtBrowse">Browse</button>
+    </div>
+  </label>
+
+  <div class="radios">
+    <label><input type="radio" name="scope" value="all" checked> All cues</label>
+    <label><input type="radio" name="scope" value="sel"> Selected clip(s)</label>
+    <label><input type="radio" name="scope" value="io"> In–Out</label>
+  </div>
+  <label style="margin-top:4px;font-size:11px"><input type="checkbox" id="keepUnselected" checked> Keep unselected cues unchanged in output</label>
+
+  <div class="row" style="margin-top:6px">
+    <span style="font-size:11px;color:#aaa" id="cueSummary">No SRT loaded</span>
+    <button class="sec sm fit" id="btnSelAll">All</button>
+    <button class="sec sm fit" id="btnSelNone">None</button>
+  </div>
+  <div class="cues" id="cueList"></div>
+
+  <h4>2. Split Rules</h4>
+  <label>Max words / line <span class="val" id="mwVal"></span>
+    <input type="range" id="maxWords" min="0" max="15" value="5">
+  </label>
+  <label>Max letters / line <span class="val" id="mcVal"></span>
+    <input type="range" id="maxLetters" min="0" max="80" value="32">
+  </label>
+  <label>Lines per cue
+    <select id="linesPerCue">
+      <option value="1">1 line (split into separate timed cues)</option>
+      <option value="2">2 lines (wrap 2 lines with line break, then split)</option>
+    </select>
+  </label>
+
+  <h4>3. Timing (Whisper / Audio)</h4>
+  <label style="font-size:11px"><input type="checkbox" id="useWhisper" checked> Use Whisper word timing (recommended)</label>
+  <div class="row">
+    <div>
+      <label>Model
+        <select id="model">
+          <option value="large-v3-turbo">large-v3-turbo</option>
+          <option value="large-v3">large-v3</option>
+          <option value="small">small</option>
+          <option value="base">base</option>
+          <option value="distil-large-v3">distil-large-v3</option>
+          <option value="medium">medium</option>
+        </select>
+      </label>
+    </div>
+    <div>
+      <label>Language
+        <select id="lang">
+          <option value="auto">Auto</option>
+          <option value="id">Indonesian</option>
+          <option value="en">English</option>
+          <option value="ja">Japanese</option>
+          <option value="ko">Korean</option>
+          <option value="zh">Chinese</option>
+        </select>
+      </label>
+    </div>
+  </div>
+  <div class="row">
+    <div>
+      <label>Device
+        <select id="device">
+          <option value="auto">Auto (CUDA / CPU)</option>
+          <option value="cuda">GPU (CUDA)</option>
+          <option value="cpu">CPU</option>
+        </select>
+      </label>
+    </div>
+    <div style="padding-top:16px">
+      <label style="margin:0;font-size:11px"><input type="checkbox" id="localOnly" checked> Cached local only</label>
+    </div>
+  </div>
+  <div class="hint" id="cacheInfo">Checking local cached Whisper models...</div>
+
+  <details>
+    <summary>Setup paths (Python, ffmpeg, output folder)</summary>
+    <label>Python <input type="text" id="py" value="python"></label>
+    <label>ffmpeg <input type="text" id="ff" value="ffmpeg"></label>
+    <label>Output folder
+      <div class="row">
+        <input type="text" id="outDir">
+        <button class="sec sm fit" id="btnOutBrowse">Browse</button>
+      </div>
+    </label>
+  </details>
+
+  <button id="btnRunCreate">Split &amp; Create Caption Track</button>
+  <button class="sec" id="btnRunSrt">Split &amp; Save SRT only</button>
+  <div class="bar"><div id="barFill"></div></div>
+  <pre id="log"></pre>
+
+  <script src="split.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>
